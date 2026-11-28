@@ -157,34 +157,56 @@ function revokedByReferrer(userId, wk = weekKey()) {
   return Object.values(state.referrals).filter((r) => r.referrerId === userId && r.week === wk && r.status === 'revoked').length;
 }
 
-async function rebuildWeeklyCountsFromDiscord(invites = null) {
+async function rebuildWeeklyCountsFromDiscord(invites = null, { audit = false } = {}) {
   const wk = weekKey();
   const allInvites = invites || await guild.invites.fetch({ cache: false });
   state.baselines[wk] ||= {};
   const counts = {};
+  let activeWeeklyUses = 0;
+  let inactiveWeeklyUses = 0;
+  let inactiveContributingLinks = 0;
+  let appliedRevocations = 0;
 
   for (const [code, link] of Object.entries(state.links)) {
     const invite = allInvites.get(code);
-    if (!invite) continue;
-
-    const uses = Number(invite.uses || 0);
     const createdWeek = weekKey(new Date(link.createdAt || Date.now()));
+    const hasBaseline = state.baselines[wk][code] != null;
+    // Expired, exhausted or deleted links still earned their observed uses.
+    // Never roll old inactive links into a new contest without a weekly baseline.
+    if (!invite && !hasBaseline && createdWeek !== wk) continue;
 
-    if (state.baselines[wk][code] == null) {
+    const uses = Math.max(0, Number(invite?.uses ?? link.lastUses ?? 0));
+    if (!hasBaseline) {
       state.baselines[wk][code] = createdWeek === wk ? 0 : uses;
     }
 
     const baseline = Number(state.baselines[wk][code] || 0);
     const weeklyUses = Math.max(0, uses - baseline);
     counts[link.referrerId] = Number(counts[link.referrerId] || 0) + weeklyUses;
-    link.lastUses = uses;
+    if (invite) {
+      link.lastUses = uses;
+      activeWeeklyUses += weeklyUses;
+    } else if (weeklyUses > 0) {
+      inactiveWeeklyUses += weeklyUses;
+      inactiveContributingLinks++;
+    }
   }
 
   for (const [uid, n] of Object.entries(counts)) {
-    counts[uid] = Math.max(0, n - revokedByReferrer(uid, wk));
+    const revoked = Math.min(n, revokedByReferrer(uid, wk));
+    appliedRevocations += revoked;
+    counts[uid] = Math.max(0, n - revoked);
   }
 
   state.weeks[wk] = counts;
+  if (audit) {
+    console.log('WEEK_COUNT_RECONCILIATION ' + JSON.stringify({
+      week: wk, activeWeeklyUses, inactiveWeeklyUses, inactiveContributingLinks, appliedRevocations,
+      netWeeklyUses: Object.values(counts).reduce((sum, n) => sum + n, 0),
+      attributedReferrals: Object.values(state.referrals).filter((ref) => ref.week === wk).length,
+      topThree: Object.values(counts).filter((n) => n > 0).sort((a, b) => b - a).slice(0, 3)
+    }));
+  }
   return counts;
 }
 
@@ -542,13 +564,18 @@ async function recoverMappings(invites) {
   return recovered;
 }
 
+function topInviters(wk = weekKey()) {
+  return Object.entries(state.weeks[wk] || {}).filter(([, n]) => Number(n) > 0)
+    .sort((a, b) => b[1] - a[1]).slice(0, 3);
+}
+
 async function leaderboardPayload() {
   const wk = weekKey();
   const weekNo = contestWeekNumber(wk);
-  const rows = Object.entries(state.weeks[wk] || {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
-  const medals = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
-  const labels = ['1ST', '2ND', '3RD', '4TH', '5TH'];
-  const podium = (await Promise.all([0,1,2,3,4].map(async (i) => {
+  const rows = topInviters(wk);
+  const medals = ['1️⃣', '2️⃣', '3️⃣'];
+  const labels = ['1ST', '2ND', '3RD'];
+  const podium = (await Promise.all([0,1,2].map(async (i) => {
     const row = rows[i];
     if (!row) return `${medals[i]} **${labels[i]}**  →  **0 invites**`;
     const [uid, count] = row;
@@ -572,7 +599,7 @@ async function leaderboardPayload() {
   c.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
   c.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(`## 🏆 LEADERBOARD\n${podium}`),
-    new TextDisplayBuilder().setContent('**🎁 The top inviters win a prize.**'),
+    new TextDisplayBuilder().setContent('**🎁 The top 3 inviters win a prize.**'),
   );
   c.addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small));
   c.addActionRowComponents(new ActionRowBuilder().addComponents(
@@ -592,9 +619,26 @@ async function findLeaderboardMessage() {
   }
   const recent = await invitesChannel.messages.fetch({ limit: 100 });
   const candidates = [...recent.values()].filter((m) => m.author.id === client.user.id);
-  const found = candidates.find((m) => JSON.stringify(m.components).includes('INVITE & EARN')) || null;
+  const found = candidates.find((m) => /INVITE & (?:WIN|EARN)/.test(JSON.stringify(m.components))) || null;
   if (found) { state.messageId = found.id; save(); }
   return found;
+}
+
+function logLeaderboardMessage(message) {
+  const text = [];
+  function visit(value) {
+    if (!value || typeof value !== 'object') return;
+    if (typeof value.content === 'string') text.push(value.content);
+    for (const child of Object.values(value)) if (child && typeof child === 'object') visit(child);
+  }
+  visit(JSON.parse(JSON.stringify(message.components)));
+  const podium = text.find((line) => line.startsWith('## 🏆 LEADERBOARD\n'));
+  const rows = podium?.split('\n').slice(1) || [];
+  if (rows.length !== 3 || !rows.every((row, i) => row.includes(['1ST','2ND','3RD'][i]))) {
+    console.warn('LEADERBOARD_VERIFICATION_FAILED ' + JSON.stringify({ messageId: message.id, rowCount: rows.length }));
+    return;
+  }
+  console.log('LEADERBOARD_VERIFIED ' + JSON.stringify({ messageId: message.id, rows }));
 }
 
 async function updateLeaderboard(force = false) {
@@ -603,12 +647,16 @@ async function updateLeaderboard(force = false) {
   if (!m) {
     m = await invitesChannel.send(await leaderboardPayload());
     state.messageId = m.id;
-    save();
+    logLeaderboardMessage(m);
+    await save();
     return;
   }
-  if (force || state.lastWeek !== wk) await m.edit(await leaderboardPayload());
+  if (force || state.lastWeek !== wk) {
+    m = await m.edit(await leaderboardPayload());
+    logLeaderboardMessage(m);
+  }
   state.lastWeek = wk;
-  save();
+  await save();
 }
 
 
@@ -713,7 +761,7 @@ async function syncInviteCounters({ bootstrap = false } = {}) {
     const currentWeek = weekKey();
     const previousWeek = state.lastWeek;
     const before = JSON.stringify(state.weeks[currentWeek] || {});
-    await rebuildWeeklyCountsFromDiscord(invites);
+    await rebuildWeeklyCountsFromDiscord(invites, { audit: bootstrap });
     const after = JSON.stringify(state.weeks[currentWeek] || {});
     const weekChanged = previousWeek !== currentWeek;
     state.lastWeek = currentWeek;
