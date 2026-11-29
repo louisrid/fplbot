@@ -204,7 +204,7 @@ async function rebuildWeeklyCountsFromDiscord(invites = null, { audit = false } 
       week: wk, activeWeeklyUses, inactiveWeeklyUses, inactiveContributingLinks, appliedRevocations,
       netWeeklyUses: Object.values(counts).reduce((sum, n) => sum + n, 0),
       attributedReferrals: Object.values(state.referrals).filter((ref) => ref.week === wk).length,
-      topFive: Object.values(counts).filter((n) => n > 0).sort((a, b) => b - a).slice(0, 5)
+      topThree: Object.values(counts).filter((n) => n > 0).sort((a, b) => b - a).slice(0, 3)
     }));
   }
   return counts;
@@ -566,18 +566,18 @@ async function recoverMappings(invites) {
 
 function topInviters(wk = weekKey()) {
   return Object.entries(state.weeks[wk] || {}).filter(([, n]) => Number(n) > 0)
-    .sort((a, b) => b[1] - a[1]).slice(0, 5);
+    .sort((a, b) => b[1] - a[1]).slice(0, 3);
 }
 
 async function leaderboardPayload() {
   const wk = weekKey();
   const weekNo = contestWeekNumber(wk);
   const rows = topInviters(wk);
-  const medals = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
-  const labels = ['1ST', '2ND', '3RD', '4TH', '5TH'];
-  const podium = (await Promise.all([0,1,2,3,4].map(async (i) => {
+  const medals = ['1️⃣', '2️⃣', '3️⃣'];
+  const labels = ['1ST', '2ND', '3RD'];
+  const podium = (await Promise.all([0,1,2].map(async (i) => {
     const row = rows[i];
-    if (!row) return `${medals[i]} **${labels[i]}**  →  **0 invites**`;
+    if (!row) return `${medals[i]} **${labels[i]}**  ·  **0 invites**`;
     const [uid, count] = row;
     const name = await resolveLeaderboardName(uid);
     return `${medals[i]} **${labels[i]}**  **${name}**  ·  **${count} invite${count === 1 ? '' : 's'}**`;
@@ -635,7 +635,7 @@ function logLeaderboardMessage(message) {
   const podium = text.find((line) => line.startsWith('## 🏆 LEADERBOARD\n'));
   const rows = podium?.split('\n').slice(1) || [];
   const prizeWording = text.includes('**🎁 The top inviter each week wins a prize.**');
-  if (rows.length !== 5 || !rows.every((row, i) => row.includes(['1ST','2ND','3RD','4TH','5TH'][i])) || !prizeWording) {
+  if (rows.length !== 3 || !rows.every((row, i) => row.includes(['1ST','2ND','3RD'][i])) || !prizeWording) {
     console.warn('LEADERBOARD_VERIFICATION_FAILED ' + JSON.stringify({ messageId: message.id, rowCount: rows.length, prizeWording }));
     return;
   }
