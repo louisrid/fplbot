@@ -204,7 +204,7 @@ async function rebuildWeeklyCountsFromDiscord(invites = null, { audit = false } 
       week: wk, activeWeeklyUses, inactiveWeeklyUses, inactiveContributingLinks, appliedRevocations,
       netWeeklyUses: Object.values(counts).reduce((sum, n) => sum + n, 0),
       attributedReferrals: Object.values(state.referrals).filter((ref) => ref.week === wk).length,
-      topThree: Object.values(counts).filter((n) => n > 0).sort((a, b) => b - a).slice(0, 3)
+      topFive: Object.values(counts).filter((n) => n > 0).sort((a, b) => b - a).slice(0, 5)
     }));
   }
   return counts;
@@ -566,16 +566,16 @@ async function recoverMappings(invites) {
 
 function topInviters(wk = weekKey()) {
   return Object.entries(state.weeks[wk] || {}).filter(([, n]) => Number(n) > 0)
-    .sort((a, b) => b[1] - a[1]).slice(0, 3);
+    .sort((a, b) => b[1] - a[1]).slice(0, 5);
 }
 
 async function leaderboardPayload() {
   const wk = weekKey();
   const weekNo = contestWeekNumber(wk);
   const rows = topInviters(wk);
-  const medals = ['1️⃣', '2️⃣', '3️⃣'];
-  const labels = ['1ST', '2ND', '3RD'];
-  const podium = (await Promise.all([0,1,2].map(async (i) => {
+  const medals = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
+  const labels = ['1ST', '2ND', '3RD', '4TH', '5TH'];
+  const podium = (await Promise.all([0,1,2,3,4].map(async (i) => {
     const row = rows[i];
     if (!row) return `${medals[i]} **${labels[i]}**  →  **0 invites**`;
     const [uid, count] = row;
@@ -599,7 +599,7 @@ async function leaderboardPayload() {
   c.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
   c.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(`## 🏆 LEADERBOARD\n${podium}`),
-    new TextDisplayBuilder().setContent('**🎁 The top 3 inviters win a prize.**'),
+    new TextDisplayBuilder().setContent('**🎁 The top inviter each week wins a prize.**'),
   );
   c.addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small));
   c.addActionRowComponents(new ActionRowBuilder().addComponents(
@@ -634,11 +634,12 @@ function logLeaderboardMessage(message) {
   visit(JSON.parse(JSON.stringify(message.components)));
   const podium = text.find((line) => line.startsWith('## 🏆 LEADERBOARD\n'));
   const rows = podium?.split('\n').slice(1) || [];
-  if (rows.length !== 3 || !rows.every((row, i) => row.includes(['1ST','2ND','3RD'][i]))) {
-    console.warn('LEADERBOARD_VERIFICATION_FAILED ' + JSON.stringify({ messageId: message.id, rowCount: rows.length }));
+  const prizeWording = text.includes('**🎁 The top inviter each week wins a prize.**');
+  if (rows.length !== 5 || !rows.every((row, i) => row.includes(['1ST','2ND','3RD','4TH','5TH'][i])) || !prizeWording) {
+    console.warn('LEADERBOARD_VERIFICATION_FAILED ' + JSON.stringify({ messageId: message.id, rowCount: rows.length, prizeWording }));
     return;
   }
-  console.log('LEADERBOARD_VERIFIED ' + JSON.stringify({ messageId: message.id, rows }));
+  console.log('LEADERBOARD_VERIFIED ' + JSON.stringify({ messageId: message.id, rows, prizeWording }));
 }
 
 async function updateLeaderboard(force = false) {
