@@ -210,7 +210,7 @@ async function rebuildWeeklyCountsFromDiscord(invites = null, { audit = false } 
   return counts;
 }
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildInvites] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildInvites, GatewayIntentBits.GuildMessages] });
 let guild, invitesChannel, landingChannel, creatorRole, memberCountChannel, generalChannel;
 let syncing = false;
 let refreshTimer = null;
@@ -231,6 +231,106 @@ const CREATOR_RANK_IDS = [
   '1430978118717538346', // New Creator
 ];
 
+const GOLD_CREATOR_ID = '1430998282510929930';
+const SILVER_CREATOR_ID = '1430998244233838763';
+const NEW_CREATOR_ID = '1430978118717538346';
+const promotionInFlight = new Set();
+let silverRetirementRunning = false;
+
+function eligibleForGold(member, requiredRole) {
+  if (!member || member.user?.bot || member.pending) return false;
+  return member.roles.cache.has(requiredRole) &&
+    !CREATOR_RANK_IDS.slice(0, 4).some(id => member.roles.cache.has(id));
+}
+
+async function awardGold(member, requiredRole, reason) {
+  if (!eligibleForGold(member, requiredRole) || promotionInFlight.has(member.id)) return false;
+  promotionInFlight.add(member.id);
+  try {
+    // Refresh before changing roles so a concurrent MEE6 promotion cannot be downgraded.
+    let fresh = await guild.members.fetch({ user: member.id, force: true });
+    if (!eligibleForGold(fresh, requiredRole)) return false;
+    const gold = guild.roles.cache.get(GOLD_CREATOR_ID);
+    if (!gold?.editable) throw new Error('Gold Creator role is not editable by this bot');
+    await fresh.roles.add(GOLD_CREATOR_ID, reason);
+    fresh = await guild.members.fetch({ user: member.id, force: true });
+    if (!CREATOR_RANK_IDS.slice(0, 4).some(id => fresh.roles.cache.has(id))) {
+      throw new Error('Gold or higher role not confirmed after award');
+    }
+    await normalizeCreatorRanks(fresh, reason);
+    return true;
+  } finally {
+    promotionInFlight.delete(member.id);
+  }
+}
+
+async function retireSilverCreatorRole() {
+  if (silverRetirementRunning || !guild) return;
+  const silver = guild.roles.cache.get(SILVER_CREATOR_ID);
+  if (!silver) return;
+  silverRetirementRunning = true;
+  let locked = false;
+  try {
+    locked = await acquireLock('retire-silver-creator-v1', 3600);
+    if (!locked) return;
+    const gold = guild.roles.cache.get(GOLD_CREATOR_ID);
+    if (!silver.editable || !gold?.editable) throw new Error('Silver or Gold role is not editable');
+    const accessGaps = [];
+    if ((silver.permissions.bitfield & ~gold.permissions.bitfield) !== 0n) accessGaps.push({ channel: 'server role permissions' });
+    for (const ch of guild.channels.cache.values()) {
+      if (!ch.permissionsFor || ch.isThread?.()) continue;
+      const silverPermissions = ch.permissionsFor(silver);
+      const goldPermissions = ch.permissionsFor(gold);
+      if (!silverPermissions?.has(PermissionsBitField.Flags.ViewChannel)) continue;
+      if (!goldPermissions || (silverPermissions.bitfield & ~goldPermissions.bitfield) !== 0n) {
+        accessGaps.push({ channel: ch.name, id: ch.id });
+      }
+    }
+    if (accessGaps.length) {
+      console.warn('SILVER_MIGRATION_BLOCKED ' + JSON.stringify({ reason: 'Gold would lose existing Silver permissions', accessGaps }));
+      return;
+    }
+    // Do not remove a role referenced by an active onboarding or AutoMod configuration.
+    const onboarding = await client.rest.get('/guilds/' + guild.id + '/onboarding');
+    const onboardingReferences = (onboarding?.prompts || []).some(p => (p.options || []).some(o => (o.role_ids || []).includes(SILVER_CREATOR_ID)));
+    const autoMod = await guild.autoModerationRules.fetch();
+    const autoModReferences = [...autoMod.values()].some(rule => rule.exemptRoles.has(SILVER_CREATOR_ID) || rule.actions.some(action => action.metadata?.roleId === SILVER_CREATOR_ID));
+    if (onboardingReferences || autoModReferences) {
+      console.warn('SILVER_MIGRATION_BLOCKED ' + JSON.stringify({ onboardingReferences, autoModReferences }));
+      return;
+    }
+    const members = await guild.members.fetch();
+    const holders = [...members.values()].filter(m => m.roles.cache.has(SILVER_CREATOR_ID));
+    let upgraded = 0, cleaned = 0, failed = 0;
+    console.log('SILVER_MIGRATION_STARTED ' + JSON.stringify({ holders: holders.length }));
+    for (const member of holders) {
+      try {
+        if (await awardGold(member, SILVER_CREATOR_ID, 'Retire Silver Creator; promote to Gold')) upgraded++;
+        else if (!member.user?.bot && CREATOR_RANK_IDS.slice(0, 4).some(id => member.roles.cache.has(id))) {
+          if (await normalizeCreatorRanks(member, 'Retire Silver Creator; keep higher rank')) cleaned++;
+        }
+      } catch (err) {
+        failed++;
+        console.error('SILVER_MEMBER_MIGRATION_FAILED ' + String(err?.message || err));
+      }
+    }
+    const verified = await guild.members.fetch();
+    const remaining = [...verified.values()].filter(m => m.roles.cache.has(SILVER_CREATOR_ID)).length;
+    if (remaining || failed) {
+      console.warn('SILVER_MIGRATION_INCOMPLETE ' + JSON.stringify({ holders: holders.length, upgraded, cleaned, failed, remaining }));
+      return;
+    }
+    await silver.delete('Retire unused Silver Creator rank after verifying all members migrated');
+    await guild.roles.fetch();
+    console.log('SILVER_MIGRATION_COMPLETE ' + JSON.stringify({ holders: holders.length, upgraded, cleaned, failed, remaining, roleDeleted: !guild.roles.cache.has(SILVER_CREATOR_ID) }));
+  } catch (err) {
+    console.error('SILVER_MIGRATION_ERROR ' + String(err?.message || err));
+  } finally {
+    if (locked) await releaseLock('retire-silver-creator-v1');
+    silverRetirementRunning = false;
+  }
+}
+
 let creatorRankSweepRunning = false;
 
 function memberCreatorRankIds(member) {
@@ -243,7 +343,8 @@ async function normalizeCreatorRanks(member, reason = 'Keep only highest creator
   if (held.length <= 1) return false;
   const remove = held.slice(1).filter((id) => guild.roles.cache.get(id)?.editable !== false);
   if (!remove.length) return false;
-  await member.roles.remove(remove, reason);
+  // Individual DELETE operations avoid replacing unrelated roles during a concurrent promotion.
+  for (const id of remove) await member.roles.remove(id, reason);
   console.log('CREATOR_RANK_NORMALIZED ' + JSON.stringify({ memberId: member.id, kept: held[0], removed: remove }));
   return true;
 }
@@ -1196,7 +1297,24 @@ client.once('clientReady', async () => {
   memberCountTimer = setInterval(() => updateVoiceMemberCount(false).catch(console.error), 300000);
   memberCountTimer.unref();
   console.log(`READY ${client.user.tag} · ${guild.name} · live sync ${cfg.pollMs/1000}s · quality sweep ${cfg.qualitySweepMs/60000}m · live voice member count enabled`);
-  setTimeout(() => sweepCreatorRanksOnce().catch(console.error), 5000).unref?.();
+  console.log('FIRST_MESSAGE_GOLD_READY ' + JSON.stringify({ goldEditable: guild.roles.cache.get(GOLD_CREATOR_ID)?.editable === true, messageIntent: client.options.intents.has(GatewayIntentBits.GuildMessages) }));
+  setTimeout(async () => {
+    await retireSilverCreatorRole();
+    await sweepCreatorRanksOnce().catch(console.error);
+  }, 5000).unref?.();
+});
+
+client.on('messageCreate', async (message) => {
+  if (!guild || message.guildId !== guildId || message.author?.bot || message.webhookId || message.system) return;
+  if (message.type !== 0 && message.type !== 19) return;
+  try {
+    const member = message.member || await guild.members.fetch(message.author.id);
+    if (await awardGold(member, NEW_CREATOR_ID, 'First server message: promote to Gold Creator')) {
+      console.log('FIRST_MESSAGE_GOLD_AWARDED');
+    }
+  } catch (err) {
+    console.error('FIRST_MESSAGE_GOLD_FAILED ' + String(err?.message || err));
+  }
 });
 
 client.on('guildMemberAdd', (member) => {
