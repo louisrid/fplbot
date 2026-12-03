@@ -1197,37 +1197,6 @@ client.once('clientReady', async () => {
   memberCountTimer.unref();
   console.log(`READY ${client.user.tag} · ${guild.name} · live sync ${cfg.pollMs/1000}s · quality sweep ${cfg.qualitySweepMs/60000}m · live voice member count enabled`);
   setTimeout(() => sweepCreatorRanksOnce().catch(console.error), 5000).unref?.();
-  // Temporary read-only diagnostic: identify the actor awarding existing creator ranks.
-  void (async () => {
-    const rankIds = new Set(CREATOR_RANK_IDS);
-    const totals = new Map();
-    let before;
-    let scanned = 0;
-    for (let page = 0; page < 8; page++) {
-      const audit = await guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 100, ...(before ? { before } : {}) });
-      const entries = [...audit.entries.values()];
-      scanned += entries.length;
-      for (const entry of entries) {
-        const additions = (entry.changes || []).filter(change => change.key === '$add').flatMap(change => Array.isArray(change.new) ? change.new : []);
-        const matched = additions.filter(role => rankIds.has(role.id));
-        if (!matched.length) continue;
-        const actor = entry.executor;
-        if (!actor?.bot) continue;
-        const key = actor.id;
-        const result = totals.get(key) || { bot: actor.username, botId: actor.id, awards: {}, latest: null };
-        for (const role of matched) {
-          const name = guild.roles.cache.get(role.id)?.name || role.name || role.id;
-          result.awards[name] = (result.awards[name] || 0) + 1;
-        }
-        const when = new Date(entry.createdTimestamp).toISOString();
-        if (!result.latest || when > result.latest) result.latest = when;
-        totals.set(key, result);
-      }
-      if (!entries.length || entries.length < 100) break;
-      before = entries.at(-1).id;
-    }
-    console.log('CREATOR_AWARD_ACTORS ' + JSON.stringify({ scanned, bots: [...totals.values()] }));
-  })().catch(error => console.warn('CREATOR_AWARD_AUDIT_ERROR ' + (error?.message || error)));
 });
 
 client.on('guildMemberAdd', (member) => {
