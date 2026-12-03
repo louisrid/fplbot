@@ -371,9 +371,33 @@ async function sweepCreatorRanksOnce() {
 }
 
 async function findChannel(id, name) {
-  if (id) return guild.channels.fetch(id).catch(() => null);
-  const q = norm(name);
-  return [...guild.channels.cache.values()].find((c) => c.isTextBased?.() && norm(c.name) === q) || null;
+  if (id) {
+    const byId = await guild.channels.fetch(id).catch(() => null);
+    if (byId?.isTextBased?.()) return byId;
+  }
+  const normalized = value => norm(String(value || '').normalize('NFKD'));
+  const q = normalized(name);
+  const channels = [...guild.channels.cache.values()].filter(c => c.isTextBased?.() && !c.isThread?.());
+  const exact = channels.find(c => normalized(c.name) === q);
+  if (exact) return exact;
+  if (q === 'join') {
+    const join = await guild.channels.fetch('1427337799451021516').catch(() => null);
+    if (join?.isTextBased?.()) return join;
+  }
+  // Recover the existing leaderboard if its channel has been renamed.
+  if (q === 'invites' || q.includes('invite')) {
+    const candidates = channels.filter(c => /invite|refer|contest|giveaway/.test(normalized(c.name)));
+    if (state.messageId) {
+      for (const ch of candidates.slice(0, 10)) {
+        const msg = await ch.messages.fetch(state.messageId).catch(() => null);
+        if (msg?.author?.id === client.user.id) return ch;
+      }
+    }
+    const named = candidates.filter(c => /^(invites?|referrals?|invite and win)$/.test(normalized(c.name)));
+    if (named.length === 1) return named[0];
+  }
+  console.warn('CHANNEL_RESOLUTION_MISSING ' + JSON.stringify({ query: name, configuredId: id || null, candidates: channels.filter(c => /join|invite|refer|contest|giveaway/.test(normalized(c.name))).map(c => ({ id: c.id, name: c.name })) }));
+  return null;
 }
 
 async function configureGeneralMediaPolicy() {
@@ -744,6 +768,7 @@ function logLeaderboardMessage(message) {
 }
 
 async function updateLeaderboard(force = false) {
+  if (!invitesChannel) return;
   const wk = weekKey();
   let m = await findLeaderboardMessage();
   if (!m) {
@@ -880,6 +905,7 @@ async function syncInviteCounters({ bootstrap = false } = {}) {
 }
 
 async function getOrCreateLink(user) {
+  if (!landingChannel) throw new Error('Referral landing channel unavailable');
   const displayName = cleanLeaderboardName(user.globalName || user.username);
   if (displayName) {
     state.names[user.id] = displayName;
@@ -1276,7 +1302,8 @@ client.once('clientReady', async () => {
       (c.type === 2 || c.type === 13) && (/^🎙️\s[\d,]+(?:\sMembers)?$/.test(c.name) || c.name === '🎙️ // 𝗛𝗔𝗡𝗚𝗢𝗨𝗧' || /^Members:/i.test(c.name))
     ) || null;
   }
-  if (!invitesChannel || !landingChannel) throw new Error('Could not find #invites and/or #join. Set their IDs in Render environment variables.');
+  console.log('INVITE_CHANNELS_RESOLVED ' + JSON.stringify({ invites: invitesChannel ? { id: invitesChannel.id, name: invitesChannel.name } : null, landing: landingChannel ? { id: landingChannel.id, name: landingChannel.name } : null }));
+  if (!invitesChannel || !landingChannel) console.warn('INVITE_CHANNEL_CONFIGURATION_INCOMPLETE; keeping other bot features online');
   if (!memberCountChannel) console.warn('Hangout voice channel could not be resolved.');
   else {
     await configureHangoutChannel();
