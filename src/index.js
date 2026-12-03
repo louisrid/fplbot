@@ -270,9 +270,21 @@ async function retireSilverCreatorRole() {
   if (!silver) return;
   silverRetirementRunning = true;
   let locked = false;
+  let leaseTimer;
+  let leaseLost = false;
+  const leaseName = 'retire-silver-creator-v1';
   try {
-    locked = await acquireLock('retire-silver-creator-v1', 3600);
+    locked = await acquireLock(leaseName, 120);
     if (!locked) return;
+    if (redis) {
+      leaseTimer = setInterval(async () => {
+        try {
+          const renewed = await redis.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], 120) else return 0 end", 1, 'fanvue:lock:' + leaseName, INSTANCE_ID);
+          if (renewed !== 1) leaseLost = true;
+        } catch { leaseLost = true; }
+      }, 30000);
+      leaseTimer.unref?.();
+    }
     const gold = guild.roles.cache.get(GOLD_CREATOR_ID);
     if (!silver.editable || !gold?.editable) throw new Error('Silver or Gold role is not editable');
     const accessGaps = [];
@@ -303,7 +315,9 @@ async function retireSilverCreatorRole() {
     const holders = [...members.values()].filter(m => m.roles.cache.has(SILVER_CREATOR_ID));
     let upgraded = 0, cleaned = 0, failed = 0;
     console.log('SILVER_MIGRATION_STARTED ' + JSON.stringify({ holders: holders.length }));
+    let processed = 0;
     for (const member of holders) {
+      if (leaseLost) throw new Error('Migration lease lost; retry will resume remaining members');
       try {
         if (await awardGold(member, SILVER_CREATOR_ID, 'Retire Silver Creator; promote to Gold')) upgraded++;
         else if (!member.user?.bot && CREATOR_RANK_IDS.slice(0, 4).some(id => member.roles.cache.has(id))) {
@@ -313,20 +327,25 @@ async function retireSilverCreatorRole() {
         failed++;
         console.error('SILVER_MEMBER_MIGRATION_FAILED ' + String(err?.message || err));
       }
+      processed++;
+      if (processed % 25 === 0) console.log('SILVER_MIGRATION_PROGRESS ' + JSON.stringify({ processed, total: holders.length, upgraded, cleaned, failed }));
     }
+    if (leaseLost) throw new Error('Migration lease lost before verification');
     const verified = await guild.members.fetch();
     const remaining = [...verified.values()].filter(m => m.roles.cache.has(SILVER_CREATOR_ID)).length;
     if (remaining || failed) {
       console.warn('SILVER_MIGRATION_INCOMPLETE ' + JSON.stringify({ holders: holders.length, upgraded, cleaned, failed, remaining }));
       return;
     }
+    if (leaseLost) throw new Error('Migration lease lost before role deletion');
     await silver.delete('Retire unused Silver Creator rank after verifying all members migrated');
     await guild.roles.fetch();
     console.log('SILVER_MIGRATION_COMPLETE ' + JSON.stringify({ holders: holders.length, upgraded, cleaned, failed, remaining, roleDeleted: !guild.roles.cache.has(SILVER_CREATOR_ID) }));
   } catch (err) {
     console.error('SILVER_MIGRATION_ERROR ' + String(err?.message || err));
   } finally {
-    if (locked) await releaseLock('retire-silver-creator-v1');
+    if (leaseTimer) clearInterval(leaseTimer);
+    if (locked) await releaseLock(leaseName);
     silverRetirementRunning = false;
   }
 }
@@ -1329,6 +1348,12 @@ client.once('clientReady', async () => {
     await retireSilverCreatorRole();
     await sweepCreatorRanksOnce().catch(console.error);
   }, 5000).unref?.();
+  // Idempotent migration: retry outstanding Silver members after a restart or transient error.
+  const silverRetry = setInterval(() => {
+    if (!guild?.roles.cache.has(SILVER_CREATOR_ID)) { clearInterval(silverRetry); return; }
+    void retireSilverCreatorRole();
+  }, 60000);
+  silverRetry.unref?.();
 });
 
 client.on('messageCreate', async (message) => {
